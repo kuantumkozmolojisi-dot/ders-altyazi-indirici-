@@ -1,0 +1,2 @@
+# ders-altyazi-indirici-
+Bağımsız 
