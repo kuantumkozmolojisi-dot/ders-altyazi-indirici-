@@ -175,12 +175,19 @@ def parse_xml_captions(raw: str) -> list[str]:
         root = ET.fromstring(raw)
     except ET.ParseError:
         return []
+    def local_name(node: ET.Element) -> str:
+        return node.tag.rsplit("}", 1)[-1]
+
+    # TTML <p>, srv biçimleri <p>/<text> kullanır; alt öğeler aynı satıra aittir.
+    nodes = [node for node in root.iter() if local_name(node) in {"p", "text"}]
     cues: list[str] = []
-    for node in root.iter():
-        if node.text and node.text.strip():
-            value = clean_caption_line(node.text)
-            if value:
-                cues.append(value)
+    for node in nodes:
+        for child in node.iter():
+            if local_name(child) == "br":
+                child.text = " "
+        value = clean_caption_line("".join(node.itertext()))
+        if value:
+            cues.append(value)
     return cues
 
 
@@ -233,19 +240,26 @@ def read_caption_cues(path: Path) -> list[str]:
                 cues.append(value)
             current.clear()
 
-    for raw_line in raw.splitlines():
-        line = raw_line.strip().replace("\ufeff", "")
+    lines = [item.strip().replace("\ufeff", "") for item in raw.splitlines()]
+    seen_timestamp = False
+    for position, line in enumerate(lines):
         if not line:
             flush()
             continue
-        upper = line.upper()
-        if upper.startswith(("WEBVTT", "NOTE", "KIND:", "LANGUAGE:", "STYLE", "REGION")):
+        # Başlık sözcükleri büyük/küçük harfe duyarlı ve tam eşleşmeli:
+        # "noter", "Notebook" gibi gerçek konuşma satırları silinmemeli.
+        if re.match(r"(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)", line) or (
+            not seen_timestamp and line.startswith(("Kind:", "Language:"))
+        ):
             flush()
             continue
         if TIMESTAMP_RE.match(line):
+            seen_timestamp = True
             flush()
             continue
-        if re.fullmatch(r"\d+", line):
+        # Yalnızca SRT sıra numarasını atla; "1923" gibi konuşma satırını koru.
+        if (re.fullmatch(r"\d+", line) and position + 1 < len(lines)
+                and TIMESTAMP_RE.match(lines[position + 1])):
             continue
         if line.startswith("Dialogue:"):
             flush()
@@ -273,45 +287,37 @@ def remove_first_words(value: str, count: int) -> str:
 
 
 def deduplicate_cues(cues: list[str], is_automatic: bool) -> list[str]:
-    """Tekrar eden altyazı satırlarını ayıkla; otomatik izlerde örtüşmeyi birleştir."""
+    """Tekrar eden altyazı satırlarını ayıkla; otomatik izlerde örtüşmeyi kırp."""
     result: list[str] = []
+    tail: list[str] = []  # Metne eklenmiş son sözcükler (örtüşme kontrolü için).
     for cue in cues:
         cue = re.sub(r"\s+", " ", cue).strip()
-        if not cue:
-            continue
         current_tokens = token_list(cue)
         if not current_tokens:
             continue
-        if not result:
-            result.append(cue)
-            continue
-        previous_tokens = token_list(result[-1])
+        previous_tokens = token_list(result[-1]) if result else []
         if current_tokens == previous_tokens:
             continue
-        if is_automatic:
-            # Otomatik altyazıda yeni satır önceki satırın tamamını içeriyorsa
-            # eski kısa satırın yerine yenisini koy (kayan altyazı tekrarını önler).
-            if len(current_tokens) > len(previous_tokens) and current_tokens[:len(previous_tokens)] == previous_tokens:
-                result[-1] = cue
-                continue
-            # Tersi durumda kısa satır, önceki uzun satırın zaten içindedir.
-            if len(previous_tokens) > len(current_tokens) and previous_tokens[:len(current_tokens)] == current_tokens:
-                continue
-            # Bir önceki satırın sonu, yenisinin başıyla örtüşüyorsa ortak kısmı sil.
-            max_overlap = min(10, len(previous_tokens), len(current_tokens))
+        added_tokens = current_tokens
+        if is_automatic and result:
+            # Kayan altyazı: yeni satırın başı, yazılan metnin sonunu tekrar ediyorsa
+            # yalnızca yeni kısmı ayrı bir satır olarak ekle.
             overlap = 0
-            for size in range(max_overlap, 1, -1):
-                if previous_tokens[-size:] == current_tokens[:size]:
+            for size in range(min(len(tail), len(current_tokens)), 1, -1):
+                if tail[-size:] == current_tokens[:size]:
                     overlap = size
                     break
+            # Tek sözcüklük önceki satırın devamı.
+            if not overlap and len(previous_tokens) == 1 and current_tokens[:1] == previous_tokens:
+                overlap = 1
             if overlap:
-                remainder = remove_first_words(cue, overlap)
-                if not remainder:
+                cue = remove_first_words(cue, overlap)
+                if not cue:
                     continue
-                result[-1] = result[-1].rstrip() + " " + remainder
-                continue
+                added_tokens = current_tokens[overlap:]
         result.append(cue)
-    return "\n".join(result).strip().splitlines() if result else []
+        tail = (tail + added_tokens)[-50:]
+    return result
 
 
 def inspect_video(url: str) -> tuple[dict | None, str]:
@@ -384,7 +390,10 @@ def publish_to_downloads(session_dir: Path, files: tuple[Path, Path, Path]) -> N
 
 
 def update_exports(session_dir: Path, records: list[dict], created_at: str) -> tuple[Path, Path, Path]:
-    transcript_files = sorted(session_dir.glob("Video_*/*.txt"))
+    transcript_files = sorted(
+        path for path in session_dir.glob("Video_*/*.txt")
+        if path.name != "INDIRME_HATASI.txt"
+    )
     combined = session_dir / "TUM_ALTYAZILAR.txt"
     sections = [
         "DERS VİDEOLARI – TÜRKÇE ALTYAZI METİNLERİ",
@@ -465,8 +474,6 @@ def process_video(
     if video_id in processed_ids:
         print("  Bu video bu oturumda daha önce işlendi; tekrar indirmiyorum.")
         return
-    processed_ids.add(video_id)
-
     primary_track = select_turkish_track(info)
     if not primary_track:
         records.append({
@@ -562,6 +569,7 @@ def process_video(
         print("  Türkçe altyazı indirilemedi/okunamadı. Ayrıntı rapora yazıldı.")
         return
 
+    processed_ids.add(video_id)  # Yalnızca başarılı video "işlendi" sayılır.
     track_type, language_code = selected_track
     track_label = f"{track_type.upper()} Türkçe ({language_code})"
     text_path = chosen.with_suffix(".txt")
@@ -633,11 +641,12 @@ def main() -> int:
         if url in processed_urls:
             print("Bu bağlantı bu oturumda zaten işlendi; tekrar indirmiyorum.\n")
             continue
-        processed_urls.add(url)
-
         # Aynı videonun farklı URL parametreleriyle tekrar eklenmesini de engelle.
         index += 1
+        successful_before = len(processed_ids)
         process_video(url, index, session_dir, records, processed_ids)
+        if len(processed_ids) > successful_before:
+            processed_urls.add(url)
 
         combined, report_path, zip_path = update_exports(session_dir, records, created_at)
         print("  Güncel dosyalar telefonun İndirilenler klasörüne kaydedildi.")
